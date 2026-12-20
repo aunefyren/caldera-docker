@@ -1,0 +1,273 @@
+name: Deploy beta images to GHCR when a new beta is detected
+
+# Mirrors `install.sh --beta`: the beta channel is "the newest build across
+# both lanes". We read the latest version on the stable lane (latest/) and on
+# the beta lane (beta/latest/) and take the higher under semver precedence
+# (1.2.3-beta.5 < 1.2.3 < 1.2.4-beta.1). So :beta tracks the betas while one is
+# ahead, and falls back to the stable release whenever stable overtakes it.
+#
+# Tags published, never touching :latest or the stable floating tags:
+#   :beta, :amd64-beta, :arm64v8-beta, :arm32v7-beta   always
+#   :<version>, :<arch>-<version>                      only for a prerelease;
+#     a stable version's tags belong to auto_build.yaml, so we don't race it.
+#
+# The last version built is recorded in version-beta.json, as version.json is
+# for the stable workflow.
+
+on:
+  schedule:
+    - cron: "30 * * * *"
+  workflow_dispatch:
+
+# Shared with the stable workflows. The tags do not overlap, but every
+# workflow in this group commits a version file to main at the end, and
+# serialising them keeps those pushes from racing each other.
+concurrency:
+  group: ghcr-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      trigger_workflow: ${{ steps.resolve.outputs.trigger_workflow }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Resolve beta channel version
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=https://releases.caldera.homes/music/headless
+
+          # Same semver comparison as install.sh's ver_gt: exit 0 iff A > B.
+          ver_gt() {
+              [[ "$1" == "$2" ]] && return 1
+              local acore="${1%%-*}" bcore="${2%%-*}" apre="" bpre=""
+              [[ "$1" != "$acore" ]] && apre="${1#*-}"
+              [[ "$2" != "$bcore" ]] && bpre="${2#*-}"
+              local IFS='.'
+              local -a a=($acore) b=($bcore) ap=($apre) bp=($bpre)
+              local i ai bi
+              for i in 0 1 2; do
+                  ai=${a[i]:-0}; bi=${b[i]:-0}
+                  ((10#$ai > 10#$bi)) && return 0
+                  ((10#$ai < 10#$bi)) && return 1
+              done
+              [[ -z "$apre" && -z "$bpre" ]] && return 1
+              [[ -z "$apre" ]] && return 0
+              [[ -z "$bpre" ]] && return 1
+              local n=${#ap[@]}; ((${#bp[@]} > n)) && n=${#bp[@]}
+              local x y
+              for ((i = 0; i < n; i++)); do
+                  x="${ap[i]-}"; y="${bp[i]-}"
+                  [[ -z "$x" && -n "$y" ]] && return 1
+                  [[ -n "$x" && -z "$y" ]] && return 0
+                  [[ "$x" == "$y" ]] && continue
+                  if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+                      ((10#$x > 10#$y)) && return 0 || return 1
+                  fi
+                  [[ "$x" =~ ^[0-9]+$ ]] && return 1
+                  [[ "$y" =~ ^[0-9]+$ ]] && return 0
+                  [[ "$x" > "$y" ]] && return 0 || return 1
+              done
+              return 1
+          }
+
+          hold() {
+            echo "::warning::$1; holding for the next poll"
+            echo "trigger_workflow=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # A failed stable fetch must not silently promote a beta below it,
+          # so that one holds. A failed beta fetch (e.g. a 404 before any beta
+          # is published) just means stable wins, as in install.sh.
+          STABLE=$(curl -sSf "$BASE/latest/latest.json" | jq -r .version) \
+            || hold "could not read the stable lane"
+          BETA=$(curl -sSf "$BASE/beta/latest/latest.json" | jq -r .version) || BETA=""
+          echo "stable lane: $STABLE, beta lane: ${BETA:-<none>}"
+
+          VERSION="$STABLE"
+          if [[ -n "$BETA" && "$BETA" != "null" ]] && ver_gt "$BETA" "$STABLE"; then
+            VERSION="$BETA"
+          fi
+          [[ -n "$VERSION" && "$VERSION" != "null" ]] || hold "no version resolved"
+
+          PRERELEASE=false
+          [[ "$VERSION" == *-* ]] && PRERELEASE=true
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+          PREVIOUS=""
+          [[ -f version-beta.json ]] && PREVIOUS=$(jq -r .version version-beta.json)
+          if [[ "$PREVIOUS" == "$VERSION" ]]; then
+            echo ":beta is already on $VERSION; nothing to do"
+            echo "trigger_workflow=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Versioned paths are immutable, so there is no CDN skew to wait out,
+          # but upstream may still be uploading the arches one by one. Build
+          # only once every tarball is actually there.
+          for arch in x86_64 aarch64 armv7; do
+            curl -sSfIL -o /dev/null "$BASE/v$VERSION/caldera-music-$VERSION-linux-$arch.tar.gz" \
+              || hold "$VERSION is not published for $arch yet"
+          done
+
+          echo "building :beta from $VERSION (was ${PREVIOUS:-<none>})"
+          echo "trigger_workflow=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check-version
+    if: needs.check-version.outputs.trigger_workflow == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      # One arch failing must not leave the others half-published under
+      # different versions any longer than necessary; let them all finish
+      # so the next run starts from a known state.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            tag: amd64
+          - platform: linux/arm64
+            tag: arm64v8
+          - platform: linux/arm/v7
+            tag: arm32v7
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{github.actor}}
+          password: ${{secrets.GIT_HUB_TOKEN}}
+
+      - name: Build ${{ matrix.tag }} image
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          PRERELEASE: ${{ needs.check-version.outputs.prerelease }}
+          IMAGE: ghcr.io/${{github.actor}}/caldera-music
+        run: |
+          TAGS="-t $IMAGE:${{ matrix.tag }}-beta"
+          if [ "$PRERELEASE" = "true" ]; then
+            TAGS="$TAGS -t $IMAGE:${{ matrix.tag }}-$VERSION"
+          fi
+          docker buildx create --use
+          docker buildx build --build-arg CALDERA_VERSION="$VERSION" \
+            --platform ${{ matrix.platform }} $TAGS --push .
+
+  create-manifests:
+    needs: [check-version, build]
+    if: needs.check-version.outputs.trigger_workflow == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{github.actor}}
+          password: ${{secrets.GIT_HUB_TOKEN}}
+
+      - name: Create multi-arch manifests
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+          PRERELEASE: ${{ needs.check-version.outputs.prerelease }}
+          IMAGE: ghcr.io/${{github.actor}}/caldera-music
+        run: |
+          docker buildx imagetools create -t $IMAGE:beta \
+            $IMAGE:amd64-beta $IMAGE:arm64v8-beta $IMAGE:arm32v7-beta
+          if [ "$PRERELEASE" = "true" ]; then
+            docker buildx imagetools create -t $IMAGE:$VERSION \
+              $IMAGE:amd64-$VERSION $IMAGE:arm64v8-$VERSION $IMAGE:arm32v7-$VERSION
+          fi
+
+  create-release:
+    needs: [check-version, create-manifests]
+    # A stable version gets its release from auto_build.yaml.
+    if: needs.check-version.outputs.trigger_workflow == 'true' && needs.check-version.outputs.prerelease == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Create GitHub prerelease
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GIT_HUB_TOKEN }}
+          tag_name: ${{ needs.check-version.outputs.version }}
+          name: Caldera Music ${{ needs.check-version.outputs.version }}
+          body: |
+            ## Multi-architecture Docker images for Caldera Music ${{ needs.check-version.outputs.version }} (beta)
+
+            ### Images available:
+            - `ghcr.io/${{ github.actor }}/caldera-music:beta` (multi-arch: amd64, arm64, arm32v7; follows the beta channel)
+            - `ghcr.io/${{ github.actor }}/caldera-music:${{ needs.check-version.outputs.version }}` (multi-arch: amd64, arm64, arm32v7)
+            - `ghcr.io/${{ github.actor }}/caldera-music:amd64-${{ needs.check-version.outputs.version }}`
+            - `ghcr.io/${{ github.actor }}/caldera-music:arm64v8-${{ needs.check-version.outputs.version }}`
+            - `ghcr.io/${{ github.actor }}/caldera-music:arm32v7-${{ needs.check-version.outputs.version }}`
+
+            Beta builds can be unstable. `:latest` stays on the stable release.
+
+            For usage instructions, see the [README](https://github.com/${{ github.repository }}/blob/main/README.md).
+          draft: false
+          prerelease: true
+          # Never let a beta become the repo's "Latest release".
+          make_latest: false
+
+  update-version:
+    needs: [check-version, create-manifests, create-release]
+    # create-release is skipped for a stable version; that is still success.
+    if: |
+      always() &&
+      needs.check-version.outputs.trigger_workflow == 'true' &&
+      needs.create-manifests.result == 'success' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.GIT_HUB_TOKEN }}
+
+      - name: Record beta version
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          jq -cn --arg v "$VERSION" '{version: $v}' > version-beta.json
+          git config --global user.name "Version updater"
+          git config --global user.email "edd933a9@duck.com"
+          git add version-beta.json
+          # [skip ci]: this pushes with a PAT, which would otherwise fire
+          # build_on_push and rebuild the stable tags for nothing.
+          git commit -m "upd: beta version bump to $VERSION [skip ci]"
+          # main may have moved (e.g. the stable bump) since checkout.
+          git pull --rebase
+          git push

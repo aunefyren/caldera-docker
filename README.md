@@ -15,6 +15,19 @@ This repository is a fork of [`anatosun/plexamp-docker`](https://github.com/anat
 
 The `latest` and version tags are multi-architecture manifests that automatically select the appropriate image for your platform.
 
+### Beta
+
+`ghcr.io/aunefyren/caldera-music:beta` follows Caldera's beta channel, the same
+build `install.sh --beta` installs: whichever is newer of the latest beta and
+the latest stable release. While a beta is ahead you get the beta; once a stable
+release overtakes it, `:beta` moves to that stable release until the next beta
+appears. It is multi-arch, with per-arch `amd64-beta`, `arm64v8-beta` and
+`arm32v7-beta` tags. Each beta also gets its own version tag, such as
+`1.2.0-beta.38`, published as a GitHub prerelease.
+
+`:latest` never picks up a beta. To try one, change `image:` in the compose
+file below to `ghcr.io/aunefyren/caldera-music:beta`.
+
 ## Authentication
 
 Caldera does **not** use Plex claim tokens. It authenticates with a Plex auth
@@ -187,18 +200,19 @@ reason: use `network_mode: host`.
 docker build -t caldera-music .
 ```
 
-Upstream publishes only a rolling `latest/` path - no versioned URLs and no
-checksums - so the build verifies instead of trusting: it downloads, then
-compares the version inside the tarball against `version.json` and **fails on a
-mismatch**. The image is therefore either exactly the version it advertises, or
-it does not build.
+Upstream publishes every release under its own versioned URL but provides no
+checksums, so the build verifies instead of trusting: it downloads the requested
+version, then compares the version inside the tarball against it and **fails on
+a mismatch**. The image is therefore either exactly the version it advertises,
+or it does not build.
 
-If upstream has moved ahead of `version.json`, either bump that file or name the
-version explicitly:
+By default the version comes from `version.json`. To build another one,
+including a beta, name it explicitly:
 
 ```bash
 docker build --build-arg CALDERA_VERSION=1.0.47 -t caldera-music .
-# or accept whatever upstream is currently serving:
+docker build --build-arg CALDERA_VERSION=1.2.0-beta.38 -t caldera-music:beta .
+# or accept whatever the stable lane is currently serving:
 docker build --build-arg CALDERA_VERSION=latest -t caldera-music .
 ```
 

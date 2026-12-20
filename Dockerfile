@@ -17,17 +17,22 @@ ARG TARGETVARIANT
 
 # Expected release. Empty (the default) pins the build to version.json, so a
 # local build reproduces the version this commit claims. CI passes the version
-# it just detected upstream. Pass "latest" to deliberately accept whatever
-# upstream is serving right now.
+# it just detected upstream -- a stable release or a beta such as
+# 1.2.0-beta.38. Pass "latest" to deliberately accept whatever the stable lane
+# is serving right now.
 ARG CALDERA_VERSION=""
 
 COPY version.json /tmp/version.json
 
-# Upstream publishes only a rolling "latest/" prefix -- there are no versioned
-# paths and no checksum files -- so the URL itself cannot pin anything. Instead
-# we download, then compare the VERSION inside the tarball against what this
-# repo expects, and fail the build on a mismatch. The image is then either
-# exactly the advertised version or it does not build; it never drifts silently.
+# Upstream publishes every release under an immutable versioned path,
+# v<version>/caldera-music-<version>-linux-<arch>.tar.gz, alongside rolling
+# latest/ (stable) and beta/latest/ prefixes. A named version is fetched from
+# its versioned path: the rolling prefixes can lag behind latest.json on the
+# CDN, and per arch at that. Only CALDERA_VERSION=latest uses the rolling
+# stable prefix. Either way there are no checksum files, so we still compare
+# the VERSION inside the tarball against what was asked for and fail the build
+# on a mismatch. The image is then either exactly the advertised version or it
+# does not build; it never drifts silently.
 RUN set -eu; \
     case "${TARGETARCH}${TARGETVARIANT:-}" in \
         amd64*) arch=x86_64  ;; \
@@ -38,13 +43,17 @@ RUN set -eu; \
            exit 1 ;; \
     esac; \
     expected="${CALDERA_VERSION:-$(jq -r '.version' /tmp/version.json)}"; \
+    base="https://releases.caldera.homes/music/headless"; \
+    if [ "$expected" = "latest" ]; then \
+        url="$base/latest/caldera-music-linux-${arch}.tar.gz"; \
+    else \
+        url="$base/v${expected}/caldera-music-${expected}-linux-${arch}.tar.gz"; \
+    fi; \
     mkdir -p /out; \
-    curl -sSfL "https://releases.caldera.homes/music/headless/latest/caldera-music-linux-${arch}.tar.gz" \
-        | tar xz -C /out; \
+    curl -sSfL "$url" | tar xz -C /out; \
     actual="$(cat /out/VERSION)"; \
     if [ "$expected" != "latest" ] && [ "$expected" != "$actual" ]; then \
-        echo "version mismatch: expected '$expected', tarball contains '$actual'" >&2; \
-        echo "upstream has moved on; bump version.json or pass --build-arg CALDERA_VERSION=$actual" >&2; \
+        echo "version mismatch: expected '$expected', tarball contains '$actual' ($url)" >&2; \
         exit 1; \
     fi; \
     echo "caldera-music $actual ($arch)"
